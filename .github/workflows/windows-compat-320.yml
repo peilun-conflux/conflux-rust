@@ -1,0 +1,75 @@
+name: Windows v3.2.0 static CRT test
+on:
+  push:
+    branches: [codex_win32_static_crt_320_01a272d3]
+    paths: [.github/workflows/windows-compat-320.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      SOURCE_SHA: b4a804d97e8da735cd831e5fb2dcb0cc3c750c9f
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b4a804d97e8da735cd831e5fb2dcb0cc3c750c9f
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare MSVC dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          choco install llvm -y
+          rustup target add "$TARGET"
+          rustc -Vv
+          vcpkg install openssl:x64-windows-static
+          echo "VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT" >> "$GITHUB_ENV"
+
+      - name: Build the release sources with a static CRT
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-cpu=haswell -C target-feature=+crt-static"
+          VCPKG_TARGET_TRIPLET: x64-windows-static
+          OPENSSL_STATIC: "1"
+        run: |
+          $toolchain = Join-Path $env:RUNNER_TEMP "static-crt.cmake"
+          @(
+            'set(WITH_MD_LIBRARY OFF CACHE BOOL "Use static CRT in RocksDB" FORCE)'
+            'set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded CACHE STRING "Use static CRT" FORCE)'
+          ) | Set-Content -Encoding ascii $toolchain
+          $env:CMAKE_TOOLCHAIN_FILE = $toolchain.Replace('\','/')
+          # Keep native libraries using /MT even when their project adds /MD.
+          $env:_CL_ = '/MT'
+          cargo build --release --locked --target $env:TARGET --features rocksdb/portable --bin conflux
+
+      - name: Check PE imports and startup
+        shell: pwsh
+        run: |
+          $exe = "target/$env:TARGET/release/conflux.exe"
+          $imports = & llvm-objdump -p $exe
+          if ($LASTEXITCODE -ne 0) { throw "PE inspection failed" }
+          $dlls = $imports | Select-String 'DLL Name:' | ForEach-Object { $_.Line.Trim() }
+          $dlls
+          if (!$dlls -or ($dlls -match 'MSVCP[0-9]|VCRUNTIME[0-9]|ucrtbase|api-ms-win-crt-|libssl|libcrypto')) {
+            throw "Static runtime check failed"
+          }
+          $version = & $exe --version
+          $version
+          if ($LASTEXITCODE -ne 0 -or "$version" -notmatch 'b4a804d') { throw "Version check failed" }
+          & $exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "CLI check failed" }
+          Get-FileHash $exe -Algorithm SHA256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: conflux-v3.2.0-windows-x64-static-crt-test
+          path: target/x86_64-pc-windows-msvc/release/conflux.exe
+          if-no-files-found: error
+          retention-days: 7
