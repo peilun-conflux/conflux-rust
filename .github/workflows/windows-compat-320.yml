@@ -1,4 +1,4 @@
-name: Windows v3.2.0 static CRT test
+name: Windows v3.2.0 Nehalem compatible test
 on:
   push:
     branches: [codex_win32_static_crt_320_01a272d3]
@@ -32,10 +32,10 @@ jobs:
           vcpkg install openssl:x64-windows-static
           echo "VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT" >> "$GITHUB_ENV"
 
-      - name: Build the release sources with a static CRT
+      - name: Build for Nehalem with portable RocksDB, portable BLST and static CRT
         shell: pwsh
         env:
-          RUSTFLAGS: "-C target-cpu=haswell -C target-feature=+crt-static"
+          RUSTFLAGS: "-C target-cpu=nehalem -C target-feature=+crt-static"
           VCPKG_TARGET_TRIPLET: x64-windows-static
           OPENSSL_STATIC: "1"
         run: |
@@ -47,7 +47,17 @@ jobs:
           $env:CMAKE_TOOLCHAIN_FILE = $toolchain.Replace('\','/')
           # Keep native libraries using /MT even when their project adds /MD.
           $env:_CL_ = '/MT'
-          cargo build --release --locked --target $env:TARGET --features rocksdb/portable --bin conflux
+          # MSVC's x64 baseline is SSE2. Keep portable native code free of /arch:AVX*.
+          $flags = $env:RUSTFLAGS.Split(' ')
+          $cfg = rustc --print cfg --target $env:TARGET @flags
+          if ($LASTEXITCODE -ne 0) { throw "Could not inspect target features" }
+          $cfg | Select-String '^target_feature'
+          if ($cfg -match '^target_feature="(avx|bmi|adx|fma)') { throw "Unexpected target features" }
+          cargo build --release --locked --target $env:TARGET --features 'rocksdb/portable,blst-portable' --bin conflux
+          if ($LASTEXITCODE -ne 0) { throw "Build failed" }
+          $meta = Get-Content "target/$env:TARGET/release/.fingerprint/blst-*/lib-blst.json" -Raw | ConvertFrom-Json
+          Write-Host "BLST features: $($meta.features)"
+          if ($meta.features -notmatch 'portable') { throw "BLST is not portable" }
 
       - name: Check PE imports and startup
         shell: pwsh
@@ -69,7 +79,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: conflux-v3.2.0-windows-x64-static-crt-test
+          name: conflux-v3.2.0-windows-x64-nehalem-compatible
           path: target/x86_64-pc-windows-msvc/release/conflux.exe
           if-no-files-found: error
           retention-days: 7
