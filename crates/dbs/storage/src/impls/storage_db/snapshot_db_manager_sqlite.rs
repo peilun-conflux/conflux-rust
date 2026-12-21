@@ -1065,6 +1065,10 @@ impl SnapshotDbManagerTrait for SnapshotDbManagerSqlite {
         let new_snapshot_db_path =
             self.get_snapshot_db_path(&snapshot_epoch_id);
 
+        // Windows can deny write access while a backup reads sqlite_latest.
+        // SQLite may then open a read-only connection even if we request
+        // read-write access. Hold the copy lock from open through close.
+        let copy_guard;
         let mut snapshot_kv_db;
         let mut snapshot_mpt_db;
         let mut cow = false;
@@ -1072,6 +1076,7 @@ impl SnapshotDbManagerTrait for SnapshotDbManagerSqlite {
         let mpt_table_in_current_db =
             self.is_mpt_table_in_current_db_for_epoch(new_epoch_height);
         let new_snapshot_root = if *old_snapshot_epoch_id == NULL_EPOCH {
+            copy_guard = self.copying_mpt_snapshot.lock();
             snapshot_mpt_db = if mpt_table_in_current_db {
                 None
             } else {
@@ -1101,7 +1106,6 @@ impl SnapshotDbManagerTrait for SnapshotDbManagerSqlite {
             };
 
             snapshot_kv_db.dump_delta_mpt(&delta_mpt)?;
-            let _open_lock = self.copying_mpt_snapshot.lock();
             snapshot_kv_db.direct_merge(
                 None,
                 &mut snapshot_mpt_db,
@@ -1133,6 +1137,8 @@ impl SnapshotDbManagerTrait for SnapshotDbManagerSqlite {
                 (temp_db_path.clone(), copied)
             };
 
+            // The KV copy above can run in parallel with an MPT backup.
+            copy_guard = self.copying_mpt_snapshot.lock();
             if recover_mpt_with_kv_snapshot_exist || copied {
                 // Open the copied database.
                 (snapshot_kv_db, snapshot_mpt_db) = self.open_snapshot_write(
@@ -1173,7 +1179,6 @@ impl SnapshotDbManagerTrait for SnapshotDbManagerSqlite {
                     }
                 };
 
-                let _open_lock = self.copying_mpt_snapshot.lock();
                 snapshot_kv_db.direct_merge(
                     old_snapshot_db,
                     &mut snapshot_mpt_db,
@@ -1192,7 +1197,6 @@ impl SnapshotDbManagerTrait for SnapshotDbManagerSqlite {
                     &snapshot_epoch_id,
                 )?;
                 snapshot_kv_db.dump_delta_mpt(&delta_mpt)?;
-                let _open_lock = self.copying_mpt_snapshot.lock();
                 self.copy_and_merge(
                     &mut snapshot_kv_db,
                     &mut snapshot_mpt_db,
@@ -1201,6 +1205,9 @@ impl SnapshotDbManagerTrait for SnapshotDbManagerSqlite {
                 )?
             }
         };
+
+        drop(snapshot_mpt_db);
+        drop(copy_guard);
 
         // Create a specific MPT database for EAR checkpoint
         let temp_mpt_path = if self.backup_mpt_snapshot
@@ -1223,7 +1230,6 @@ impl SnapshotDbManagerTrait for SnapshotDbManagerSqlite {
 
         in_progress_snapshot_info.merkle_root = new_snapshot_root.clone();
         drop(snapshot_kv_db);
-        drop(snapshot_mpt_db);
         let locked = snapshot_info_map_rwlock.write();
 
         if !recover_mpt_with_kv_snapshot_exist {
